@@ -1,0 +1,14 @@
+# client data and generated workings – never commit
+/input/
+/output/
+/pdf/
+*.xlsx
+~$*
+
+/venv/
+__pycache__/
+*.pyc
+.env
+.vscode/
+.idea/
+graphify-out/

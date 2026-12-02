@@ -1,0 +1,24 @@
+# /etc/systemd/system/audittds.service
+[Unit]
+Description=Audit TDS (FastAPI + built React frontend)
+After=network.target
+
+[Service]
+User=audittds
+Group=audittds
+WorkingDirectory=/opt/audittds/backend
+Environment=AUDITTDS_MAX_UPLOAD_MB=1024
+Environment=AUDITTDS_KEEP_DAYS=7
+# Bound to localhost only: nginx is the public entry point.
+# 2 workers = two large clients can be processed at once; each big file needs several GB of RAM.
+ExecStart=/opt/audittds/backend/venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 2 --timeout-keep-alive 30
+Restart=always
+RestartSec=5
+# hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=/opt/audittds/backend/output
+
+[Install]
+WantedBy=multi-user.target
