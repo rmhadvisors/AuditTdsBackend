@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import re
 import os
 import secrets
 import time
@@ -15,7 +16,7 @@ from pathlib import Path
 from urllib.parse import quote
 from typing import Optional
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
@@ -156,12 +157,95 @@ def process_local():
     return {"file": name, "download": f"/api/download/{name}", "note": note, **_stats(res)}
 
 
+def _safe_name(s: str) -> str:
+    """Keep a download name readable but harmless: letters, digits, spaces and . - _ & ( ) only."""
+    s = re.sub(r"[^\w .&()-]+", " ", s or "", flags=re.UNICODE)
+    return re.sub(r"\s+", " ", s).strip(" .")[:120]
+
+
+def _fy(period_from: str) -> str:
+    """'20250401' -> 'FY 2025-26' (Indian financial year April–March)."""
+    if len(period_from) != 8:
+        return ""
+    y, mth = int(period_from[:4]), int(period_from[4:6])
+    start = y if mth >= 4 else y - 1
+    return f"FY {start}-{(start + 1) % 100:02d}"
+
+
+_ENTITY_WORDS = {
+    "private", "pvt", "pvt.", "limited", "ltd", "ltd.", "llp", "opc", "inc", "co", "co.", "company",
+    "corporation", "corp", "enterprises", "enterprise", "traders", "trading", "industries", "and", "&",
+    "sons", "brothers", "bros", "associates", "agencies", "agency", "the", "(india)", "india",
+}
+
+
+def _client_prefix(client: str) -> str:
+    """'ABC Private Limited' -> 'ABC', 'M M Enterprises' -> 'MM': drop the business-type words,
+    join single-letter initials. Falls back to the first word if nothing is left."""
+    words = _safe_name(client).split()
+    if not words:
+        return ""
+    core = [w for w in words if w.lower().strip("().,") not in _ENTITY_WORDS and w.lower() not in _ENTITY_WORDS]
+    core = core or words[:1]
+    if all(len(w.strip(".")) == 1 for w in core):          # initials: 'M M' -> 'MM'
+        return "".join(w.strip(".") for w in core).upper()
+    out, buf = [], ""
+    for w in core:                                       # 'A B C Infra' -> 'ABC Infra'
+        if len(w.strip(".")) == 1:
+            buf += w.strip(".").upper()
+        else:
+            if buf:
+                out.append(buf)
+                buf = ""
+            out.append(w)
+    if buf:
+        out.append(buf)
+    return " ".join(out)
+
+
+_MON = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+
+
+def _period_label(p_from: str, p_to: str) -> str:
+    """Name the span the vouchers cover, by month:
+    whole FY -> 'FY 2025-26'; a quarter -> 'Q2 FY 2025-26'; one month -> 'Jun 2025';
+    other spans -> 'Apr-Aug 2025' or 'Nov 2025-Feb 2026'."""
+    if len(p_from) != 8:
+        return ""
+    if len(p_to) != 8:
+        return _fy(p_from)
+    y1, m1, y2, m2 = int(p_from[:4]), int(p_from[4:6]), int(p_to[:4]), int(p_to[4:6])
+    fy1, fy2 = _fy(p_from), _fy(p_to)
+    fm1, fm2 = (m1 - 4) % 12, (m2 - 4) % 12            # month index inside the FY: Apr = 0 ... Mar = 11
+    if fy1 == fy2:
+        if fm1 == 0 and fm2 == 11:
+            return fy1
+        if fm1 % 3 == 0 and fm2 == fm1 + 2:
+            return f"Q{fm1 // 3 + 1} {fy1}"
+    elif fm1 == 0 and fm2 == 11:                       # several whole FYs: 'FY 2024-25 to 2025-26'
+        return f"{fy1} to {fy2[3:]}"
+    if (y1, m1) == (y2, m2):
+        return f"{_MON[m1 - 1]} {y1}"
+    if y1 == y2:
+        return f"{_MON[m1 - 1]}-{_MON[m2 - 1]} {y1}"
+    return f"{_MON[m1 - 1]} {y1}-{_MON[m2 - 1]} {y2}"
+
+
+def _download_name(client: str, period_from: str, period_to: str = "") -> str:
+    """'TDS Working - MM - FY 2025-26.xlsx' (client prefix and period left out when not known)."""
+    parts = ["TDS Working", _client_prefix(client), _period_label(period_from, period_to)]
+    return " - ".join(p for p in parts if p) + ".xlsx"
+
+
 @app.get("/api/download/{name}")
-def download(name: str):
+def download(name: str, as_name: Optional[str] = Query(None, alias="as")):
+    """The stored file keeps its unguessable name; `as` is the readable name the browser saves it under."""
     p = (OUTPUT_DIR / name).resolve()
     if p.parent != OUTPUT_DIR.resolve() or not p.exists():
         raise HTTPException(404, "File not found")
-    return FileResponse(p, media_type=XLSX, filename=name)
+    nice = _safe_name(as_name or "")
+    nice = (nice if nice.lower().endswith(".xlsx") else f"{nice}.xlsx") if nice else name
+    return FileResponse(p, media_type=XLSX, filename=nice)
 
 
 # ---------------------------------------------------------------------------------------------- dashboard API
@@ -169,7 +253,7 @@ def _f(x) -> float:
     return float(x or 0)
 
 
-def _analyse_payload(engine: TDSEngine, res: Result, vouchers, name: str) -> dict:
+def _analyse_payload(engine: TDSEngine, res: Result, vouchers, name: str, client: str = "") -> dict:
     """Everything the web dashboard shows: totals, section table, issues, review points, JSON check."""
     from collections import Counter, defaultdict
     from app.engine import family
@@ -225,9 +309,11 @@ def _analyse_payload(engine: TDSEngine, res: Result, vouchers, name: str) -> dic
     adj = [{"date": p.date, "ledger": p.party, "amount": -_f(p.amount), "detail": p.detail}
            for p in res.review if p.category == "TDS liability written back"]
     books_net = books - sum(Decimal(str(a["amount"])) for a in adj)
+    nice = _download_name(client, res.period[0], res.period[1])
 
     return {
-        "file": name, "download": f"/api/download/{name}",
+        "file": nice, "client": client,
+        "download": f"/api/download/{name}?as={quote(nice)}",
         "period": {"from": res.period[0], "to": res.period[1]},
         "vouchers": len(vouchers), "rows": len(res.rows),
         "totals": {"tally": _f(tally), "reversals": _f(reversals), "due": _f(due), "short": _f(short),
@@ -241,7 +327,7 @@ def _analyse_payload(engine: TDSEngine, res: Result, vouchers, name: str) -> dic
     }
 
 
-def _analyse_sync(m: bytes, t: bytes, o: Optional[bytes]) -> dict:
+def _analyse_sync(m: bytes, t: bytes, o: Optional[bytes], client: str = "") -> dict:
     try:
         masters = parse_masters(m)
         vouchers = parse_transactions(t)
@@ -257,24 +343,26 @@ def _analyse_sync(m: bytes, t: bytes, o: Optional[bytes]) -> dict:
         raise HTTPException(400, f"overrides.json is not valid JSON: {e}")
     engine = TDSEngine(masters, vouchers, ov)
     res = engine.run()
-    xlsx = build_workbook(res, title="TDS Working")
+    client = _safe_name(client)
+    xlsx = build_workbook(res, title=f"TDS Working – {client}" if client else "TDS Working")
     name = _out_name()
     OUTPUT_DIR.mkdir(exist_ok=True)
     _cleanup_output()
     (OUTPUT_DIR / name).write_bytes(xlsx)
-    return _analyse_payload(engine, res, vouchers, name)
+    return _analyse_payload(engine, res, vouchers, name, client)
 
 
 @app.post("/api/analyse")
 async def analyse(master: UploadFile = File(..., description="Tally Master.json"),
                   transactions: UploadFile = File(..., description="Tally Transactions.json"),
-                  overrides: Optional[UploadFile] = File(None, description="overrides.json, optional")):
+                  overrides: Optional[UploadFile] = File(None, description="overrides.json, optional"),
+                  client: Optional[str] = Form(None, description="client name for the download, optional")):
     """Upload the Tally JSONs; saves the Excel in backend/output and returns the dashboard data as JSON.
     The heavy work runs in a worker thread so one large client does not block other requests."""
     m = await _read(master, "Master.json")
     t = await _read(transactions, "Transactions.json")
     o = await _read(overrides, "overrides.json")
-    return await run_in_threadpool(_analyse_sync, m, t, o)
+    return await run_in_threadpool(_analyse_sync, m, t, o, client or "")
 
 
 # ---------------------------------------------------------------------------------------------- built frontend

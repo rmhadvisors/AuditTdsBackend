@@ -181,6 +181,8 @@ class Result:
     party_display: Dict[str, str]
     company: str = ""
     period: Tuple[str, str] = ("", "")
+    # payees with no row in the working: (ledger, credited in bills, paid, date of last bill/payment)
+    others: List[Tuple[str, Decimal, Decimal, str]] = field(default_factory=list)
 
 
 # ----------------------------------------------------------------------------------------------- engine
@@ -496,7 +498,35 @@ class TDSEngine:
 
         dates = [v.date for v in self.v if v.date]
         return Result(rows=rows, review=self.review, party_pan=self.pan_by_key, party_display=self.display,
-                      period=(min(dates) if dates else "", max(dates) if dates else ""))
+                      period=(min(dates) if dates else "", max(dates) if dates else ""),
+                      others=self._other_payees(rows))
+
+    def _other_payees(self, rows: List[WorkRow]) -> List[Tuple[str, Decimal, Decimal, str]]:
+        """Every payee in the books that has no row in the working: a party ledger that was paid (debited in a
+        Payment voucher) or credited in a bill (a voucher with an expense ledger). Customers who only paid money
+        in, banks and tax ledgers are not payees. Sorted by name."""
+        in_working = {r.party for r in rows}
+        credited: Dict[str, Decimal] = defaultdict(lambda: D0)
+        paid: Dict[str, Decimal] = defaultdict(lambda: D0)
+        last: Dict[str, str] = {}
+        for vch in self.v:
+            kinds = [(l, self.kind_of(l.ledger)) for l in vch.lines]
+            vt = vch.vtype.upper()
+            if vt in ("RECEIPT", "CONTRA"):
+                continue
+            has_exp = any(k == "EXP" and l.dr > 0 for l, k in kinds)
+            for l, k in kinds:
+                if k != "PARTY" or l.ledger in in_working:
+                    continue
+                if vt == "PAYMENT" and l.dr > 0:
+                    paid[l.ledger] += l.dr
+                elif has_exp and l.dr < 0:
+                    credited[l.ledger] += -l.dr
+                else:
+                    continue
+                last[l.ledger] = max(last.get(l.ledger, ""), vch.date)
+        names = sorted(set(credited) | set(paid), key=str.upper)
+        return [(n, credited[n], paid[n], last[n]) for n in names]
 
     def _bill_row(self, vch: Voucher, p: Line, gross: Decimal, taxable: Decimal, sec: str, booked: Decimal,
                   basis: List[str], kind: str = "bill") -> WorkRow:
